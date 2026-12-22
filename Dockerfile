@@ -8,5 +8,6 @@ ADD opensyslog_helper.py opensyslog_syslog.py main_opensyslog.py restful_server.
 
 ARG GIT_TAG=unknown
 LABEL version=$GIT_TAG
+LABEL org.opencontainers.image.source=https://github.com/scadaguru/syslog_unifi
 
 CMD ["python", "-u", "./main_opensyslog.py"]
