@@ -12,6 +12,8 @@ notifications:
   max_notify_count_per_device_per_day: 5 # default: 5, this will apply for all notification types, to disable it make this number very high like 99999
   do_not_disturb_start_hour: 22 # default: 22, if start/end both same then igored and will notify always
   do_not_disturb_end_hour: 8 # default: 8, if start/end both same then igored and will notify always, if end_hour is lower than start_hour it will assume next day!
+  history_keep_days: 7 # default: 7, notification_history.json keeps only this many days (trimmed once a day)
+  history_save_interval_seconds: 300 # default: 300, history is kept in memory and written to disk at most this often (and on container stop)
 
 telegram:
   chat_id: CHAT_ID # telegram chat-id something like 123456789

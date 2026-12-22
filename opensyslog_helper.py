@@ -2,6 +2,8 @@ import datetime
 import os
 import json
 import csv
+import threading
+import time
 import traceback
 import yaml
 import requests
@@ -48,6 +50,7 @@ class OpensyslogHelper:
             self.print(self.log_level_info, "OpensyslogHelper:__init__(): Creating folder: " + self.log_folder)
 
         self.setup_lookup_csv_file()
+        self.setup_notification_history()
 
     def get_log_level_to_string(self, log_level):
         log_level_str = ": "
@@ -121,17 +124,88 @@ class OpensyslogHelper:
     def save_dhcpack_status_json(self, dhcp_ack_json):
         self.save_json_file(self.config_folder + const.JSON_FILE_UNIFI_DHCPACK_FILE, dhcp_ack_json)
 
+    # ---- notification history (ver-03) ----
+    # Kept in memory, trimmed to history_keep_days, and written to disk by a background thread
+    # at most every history_save_interval_seconds (atomic write). Before ver-03 the whole file was
+    # re-read and re-written on every DHCPACK and never trimmed (61 MB, many GB/day of SSD writes).
+    def setup_notification_history(self):
+        notifications_config = self.config.get("notifications", {}) or {}
+        self.history_keep_days = int(notifications_config.get("history_keep_days", const.HISTORY_KEEP_DAYS))
+        self.history_save_interval = int(notifications_config.get("history_save_interval_seconds", const.HISTORY_SAVE_INTERVAL_SECONDS))
+        self.history_file = self.config_folder + const.JSON_FILE_NOTIFICATION_HIST_FILE
+        self.history_lock = threading.Lock()
+        self.history_json = self.load_json_file(self.history_file)
+        self.history_dirty = False
+        self.history_trimmed_on = None
+        self.trim_notification_history()
+        self.flush_notification_history()
+        msg_str = f"Notification history: {len(self.history_json)} entries, keep {self.history_keep_days} days, save every {self.history_save_interval}s"
+        self.print(self.log_level_info, msg_str)
+        save_thread = threading.Thread(target=self.history_save_thread, daemon=True)
+        save_thread.start()
+
+    def history_save_thread(self):
+        while True:
+            time.sleep(self.history_save_interval)
+            self.trim_notification_history()
+            self.flush_notification_history()
+
+    def trim_notification_history(self):
+        """Drop entries older than history_keep_days; runs at most once per day"""
+        today = datetime.date.today()
+        if self.history_trimmed_on == today:
+            return
+        cutoff = (today - datetime.timedelta(days=self.history_keep_days)).strftime('%Y-%m-%d')
+        with self.history_lock:
+            before = len(self.history_json)
+            self.history_json = {k: v for k, v in self.history_json.items() if k >= cutoff}
+            removed = before - len(self.history_json)
+            if removed:
+                self.history_dirty = True
+            self.history_trimmed_on = today
+        if removed:
+            self.print(self.log_level_info, f"Notification history: trimmed {removed} entries older than {cutoff}")
+
+    def flush_notification_history(self):
+        """Write history to disk if it changed since the last write"""
+        with self.history_lock:
+            if not self.history_dirty:
+                return
+            data = json.dumps(self.history_json, indent=4)
+            self.history_dirty = False
+        if not self.save_text_file_atomic(self.history_file, data):
+            with self.history_lock:
+                self.history_dirty = True  # retry on the next cycle
+
     def load_notification_history_json(self):
-        return self.load_json_file(self.config_folder + const.JSON_FILE_NOTIFICATION_HIST_FILE)
+        with self.history_lock:
+            return dict(self.history_json)
 
     def append_notification_history(self, notification_text):
-        history_json = self.load_json_file(self.config_folder + const.JSON_FILE_NOTIFICATION_HIST_FILE)
         date_time_now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-        history_json[date_time_now] = notification_text
-        self.save_notification_history(history_json)
+        with self.history_lock:
+            self.history_json[date_time_now] = notification_text
+            self.history_dirty = True
 
-    def save_notification_history(self, notification_history_json):
-        self.save_json_file(self.config_folder + const.JSON_FILE_NOTIFICATION_HIST_FILE, notification_history_json)
+    def save_text_file_atomic(self, file_with_path, text):
+        """Write to a temp file and rename over the target, keeping the old owner/mode"""
+        tmp_file = file_with_path + ".tmp"
+        try:
+            old_stat = os.stat(file_with_path) if os.path.exists(file_with_path) else None
+            with open(tmp_file, 'w') as file_handle_write:
+                file_handle_write.write(text)
+            if old_stat is not None:
+                os.chmod(tmp_file, old_stat.st_mode & 0o7777)
+                try:
+                    os.chown(tmp_file, old_stat.st_uid, old_stat.st_gid)
+                except OSError:
+                    pass
+            os.replace(tmp_file, file_with_path)
+            return True
+        except OSError as e:
+            exception_info = f"save_text_file_atomic: {file_with_path}: exception: {str(e)}\n Call Stack: {str(traceback.format_exc())}"
+            self.print(self.log_level_error, exception_info)
+            return False
 
     def load_json_file(self, file_with_path):
         json_data = {}
